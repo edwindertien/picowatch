@@ -137,6 +137,62 @@ recovery procedure itself (bus pulses + the touch chip's required 50ms
 reset settle time + peripheral re-init), not blocking. It's a hiccup, not a
 freeze, but it's still there.
 
+## Findings from Waveshare's own reference code
+
+Waveshare publishes C (pico-sdk), Arduino, and Python examples for this
+board directly (not through this project) — comparing against them
+confirmed some things and corrected others:
+
+**Confirmed correct:** every pin in `board_pins.h` matches Waveshare's own
+`DEV_Config.h` exactly (SDA/SCL, all display SPI pins, touch INT/RST, both
+IMU INT pins, RTC INT, buzzer, battery ADC+channel, both PWR pins).
+
+**Tried and reverted:**
+- `IMU_I2C_ADDR`: Waveshare's own driver tries `0x6A` first, `0x6B`
+  second, so this was changed to `0x6A` on that basis. **Tested on this
+  actual unit and it broke IMU detection entirely** (and, since a
+  continuously-failing 20Hz IMU read drives the I2C fault-recovery logic
+  into a tight loop, cascaded into constant I2C recovery cycles and a
+  collapsed touch rate too). Reverted to `0x6B`, which is what this unit
+  has used reliably all along. Lesson: SA0 strapping likely varies by
+  manufacturing batch — trust your own unit's empirical behavior over a
+  vendor reference default. If IMU detection ever fails on a different
+  unit, `0x6A` is worth trying, but verify it doesn't regress before
+  keeping it.
+- PWR button pin: changed to `INPUT_PULLUP` per Waveshare's config, but
+  reverted alongside the IMU change without independent re-verification
+  (the IMU regression made isolating each change's effect impractical in
+  the moment). Back to plain `INPUT`, the last known-working state. This
+  one is worth revisiting on its own, separately from the IMU change, if
+  button behavior ever needs more work.
+
+**Corrects an earlier roadmap assumption:** Waveshare's touch examples use
+a real hardware interrupt on **RISING** edge (not falling, which is what
+I'd guessed at when this idea first came up). Both their examples also do
+the I2C read directly inside the ISR — not something I'd recommend copying
+as-is (flag-and-defer-to-loop is the safer pattern), but it confirms
+edge-triggered interrupts are the intended approach for this chip, and
+that the RP2040 tolerates I2C-in-ISR fine here if you did want to match
+their pattern exactly.
+
+**New information, not yet applied:**
+- `CST816_DisAutoSleep` (register `0xFE`) is written on every touch-chip
+  init in Waveshare's code to disable its automatic 2-second idle sleep.
+  Our driver never touches this register.
+- The touch chip's INT pulse width defaults to roughly 1ms (possibly as
+  short as 0.1ms) — too brief to reliably catch with a polled
+  `digitalRead()`, which is why any move to interrupt-driven touch needs a
+  true `attachInterrupt()`, not a level poll of the INT pin.
+- Waveshare's touch driver does a real `WHO_AM_I` check (register `0xA7`
+  should read `0xB5`) before considering the chip detected — stronger than
+  our driver's plain "did it ACK" check.
+- No battery-voltage divider ratio anywhere in Waveshare's own examples
+  either — genuinely undocumented, not something specific to this project.
+- The pico-sdk C example requests a 200MHz SPI clock (the SDK silently
+  clamps to whatever's achievable) — there's likely real headroom above
+  our current 24MHz if display refresh speed becomes worth prioritizing
+  over the buzzer-coupling concern again.
+
 ## Roadmap: making this less hiccup-prone
 
 None of these are implemented yet — they're options worth picking between
@@ -145,12 +201,16 @@ rather than defaults to silently add, since each has a real trade-off.
 1. **Interrupt-driven touch instead of fixed-interval polling.**
    `TOUCH_INT_PIN` is wired but currently unused — the driver polls every
    16ms regardless of whether the chip is mid-scan, which is exactly the
-   condition that triggers the long stretch. If the CST816T pulls INT low
-   only when a fresh report is genuinely ready, gating reads on that
-   instead of a fixed timer would mean we simply never poll it while it's
-   busy. This is the most likely candidate to meaningfully reduce *how
-   often* stalls happen, not just how fast they resolve. Untested — the
-   chip's INT behavior in this design wasn't confirmed during this session.
+   condition that triggers the long stretch. Waveshare's own examples
+   confirm this chip pulses INT on **RISING** edge (corrected from an
+   earlier guess of falling) and that a true `attachInterrupt()` is needed
+   rather than a polled `digitalRead()`, since the pulse can be as short as
+   ~1ms. Also worth adding alongside this: `CST816_DisAutoSleep` (register
+   `0xFE`) to disable the chip's 2-second auto-sleep, and a proper
+   `WHO_AM_I` check (register `0xA7` == `0xB5`) for detection instead of a
+   bare I2C ACK — both present in Waveshare's reference driver, absent from
+   ours. This is the most likely candidate to meaningfully reduce *how
+   often* stalls happen, not just how fast they resolve.
 
 2. **Adaptive backoff during heavy touch.** The touch report includes a
    finger/contact count; when it's high (heavy multi-touch), temporarily

@@ -33,8 +33,14 @@
 // ---- IMU: QMI8658 6-axis (accel + gyro), I2C addr 0x6B (fallback 0x6A) ----
 #define IMU_INT1_PIN     23
 #define IMU_INT2_PIN     24
-#define IMU_I2C_ADDR     0x6B   // if the board doesn't respond, try 0x6A -
-                                 // SA0 strapping wasn't legible in the schematic text dump
+#define IMU_I2C_ADDR     0x6B   // Confirmed working on this actual unit throughout
+                                 // this project. Waveshare's own reference code
+                                 // defaults to 0x6A first - tried that based on
+                                 // their example, but it broke IMU detection
+                                 // entirely on this board, so SA0 strapping likely
+                                 // varies by manufacturing batch. Trust this
+                                 // empirical value over the vendor default. If a
+                                 // different unit doesn't detect, try 0x6A.
 
 // ---- RTC: PCF85063ATL, I2C addr 0x51 (fixed) ----
 #define RTC_INT_PIN      18
