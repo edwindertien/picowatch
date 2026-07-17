@@ -1,2 +1,183 @@
-# picowatch
-The readme
+# Waveshare RP2040-Touch-LCD-1.69 — PlatformIO / arduino-pico project
+
+Full peripheral bring-up for https://www.waveshare.com/wiki/RP2040-Touch-LCD-1.69:
+- Display: ST7789V2, 240×280, SPI — composed via an off-screen canvas framebuffer
+- Touch: CST816T, I2C — fading touch-point feedback
+- IMU: QMI8658 (accel + gyro), I2C — live scrolling graphs
+- RTC: PCF85063ATL, I2C — analog clock page
+- Buzzer, backlight PWM, battery ADC
+- Three pages (analog clock / graphs / diagnostics), cycled with the PWR button
+- Serial command interface for status/diagnostics (see below)
+
+## Hardware verification
+
+Pin assignments in `include/board_pins.h` were pulled directly from the
+board's schematic PDF (Waveshare's wiki page itself returns bot-detection
+errors to automated fetches, so I went to the schematic instead of trusting
+a secondhand pinout table). Cross-checked against Waveshare's sibling board
+(RP2040-Touch-LCD-1.28), which shares the same SPI/touch/IMU pin layout —
+the numbers agree.
+
+**One thing I could not verify from the schematic text dump:** the QMI8658's
+SA0 strap, which determines whether its I2C address is `0x6B` or `0x6A`.
+I've defaulted to `0x6B`. If `imu.begin()` reports "not detected" over
+serial, flip `IMU_I2C_ADDR` in `board_pins.h` to `0x6A`, or better, flash
+`extras/i2c_scanner/i2c_scanner.cpp` first and read the actual address off
+the bus.
+
+The battery ADC reading (`readBatteryVoltage()` in `main.cpp`) returns the
+raw pin voltage, not true VBAT — the resistor-divider ratio wasn't legible
+in the schematic text extraction. Measure your actual battery voltage with
+a multimeter once and derive the divider ratio, then hardcode it.
+
+## Getting started
+
+1. Install the PlatformIO extension in VS Code.
+2. Open this folder as a PlatformIO project (`File > Open Folder`).
+3. Connect the board: hold BOOT, plug in USB-C, release BOOT (it will
+   mount as a USB drive the first time — after that, PlatformIO's normal
+   upload works directly).
+4. Build & Upload (PlatformIO icon in the sidebar, or `pio run -t upload`).
+5. Open the Serial Monitor at 115200 baud.
+
+## Serial commands
+
+Boot-time log lines are usually lost (the USB CDC port typically isn't open
+yet when `setup()` runs, and there's no buffering of missed output), so
+day-to-day diagnostics work by typing a command + Enter instead of trying to
+catch a live stream at the right moment:
+
+| Command      | Effect                                                        |
+|--------------|-----------------------------------------------------------------|
+| `status`     | One-shot line: page, touch mode, IMU/RTC OK/FAIL, I2C recovery count, PWR press count, loop rate |
+| `log`        | Dumps the last 20 recorded fault/recovery events with timestamps — recorded into a RAM ring buffer as they happen, so history is available even if nothing was connected at the time |
+| `stream on`  | Prints `status` continuously at 5Hz                              |
+| `stream off` | Stops streaming                                                  |
+| `help`       | Lists commands                                                  |
+
+## Project layout
+
+```
+platformio.ini          - build config, board = rpipico, core = earlephilhower
+include/board_pins.h     - all verified GPIO/I2C pin + address definitions
+lib/CST816T/             - touch controller driver (polling-based, + reset())
+lib/QMI8658/              - IMU driver (accel + gyro + temp)
+lib/PCF85063/             - RTC driver (get/set date-time)
+src/main.cpp             - main app: 3 pages, canvas framebuffer, I2C
+                            recovery, serial commands (see below)
+extras/i2c_scanner/      - standalone I2C bus scanner sketch
+```
+
+### `src/main.cpp` structure
+
+- **Canvas framebuffer**: everything below the static header composes into
+  an off-screen `GFXcanvas16` (~119KB RAM) before being blitted to the
+  display, so redraws never show a "cleared, not yet redrawn" flash.
+- **Page 1 (clock)**: analog station-clock face, redrawn once per second.
+- **Page 2 (graphs)**: scrolling accel/gyro traces, ~10Hz.
+- **Page 3 (diagnostics)**: peripheral status, I2C recovery count, PWR press
+  count, loop rate, uptime, raw battery ADC, free heap.
+- **Fading touch dots**: snapshot the real pixels under them before drawing,
+  so they restore exactly rather than assuming a black background.
+- **I2C fault recovery**: see below — this is the most fragile part of the
+  system and the one most likely to need further tuning on your unit.
+- **RTC seeding**: `seedRtcFromCompileTime()` sets the clock from the
+  firmware's own build timestamp on every boot. This is a **temporary**
+  stand-in for not having an RTC backup battery installed — remove that call
+  once you add one, or it'll keep overwriting the RTC's real time on every
+  reflash.
+
+## Notes / things worth double-checking on your unit
+
+- **Display offset**: `LCD_ROW_OFFSET = 20` in `board_pins.h` is the typical
+  value for a 240×280 ST7789 panel that isn't fully addressed by the
+  controller's native 240×320 RAM. If the image is shifted or clipped,
+  adjust this.
+- **Display inversion**: `tft.invertDisplay(true)` is called in `setup()`.
+  Some ST7789V2 batches need this, some don't — if colors look like a
+  photo negative, remove that line.
+- **IMU scale factors**: `QMI8658.h` configures ±4g / ±512dps ranges with
+  scale factors computed from those settings. Double check against the
+  QMI8658A datasheet if you need tighter accuracy or different ranges
+  (ODR/range are both set via the `CTRL2`/`CTRL3` registers).
+- **RTC backup battery**: PCF85063 keeps time via its own battery header
+  (separate from the main LiPo). Without one installed, it loses time on
+  every power cycle — hence the compile-time seeding described above.
+
+## Known issue: touch-related I2C stalls, and what's been done about it
+
+**Root cause:** the CST816T touch controller uses I2C clock stretching (a
+legitimate I2C mechanism where a slave holds SCL low while it's busy) while
+processing touch data. Under light use this is brief and invisible; under
+heavy, sustained multi-touch it appears to stretch for unusually long
+periods — likely the chip's internal processing backing up under continuous
+contact data, not a documented behavior Waveshare specifically designed
+around. Since all three peripherals share one I2C bus, a long stretch from
+the touch controller blocks IMU/RTC reads too.
+
+This is *partly* "by design": clock stretching is standard I2C, and the
+RP2040 I2C hardware waiting for it is correct master behavior. The problem
+is the touch chip's stretch duration under stress being impractically long
+for a bus shared with time-sensitive peripherals.
+
+**Mitigations currently in place** (see `noteI2CResult()`, `recoverI2CBus()`,
+`CST816T::reset()` in `main.cpp`):
+1. `Wire1.setTimeout(50)` — makes a stuck transaction fail after 50ms
+   instead of blocking for seconds. This is the fix that mattered most:
+   before it, a stall could block the *entire* main loop (display, buzzer,
+   button, everything) for ~2.5 seconds. After it, the same event resolves
+   in ~250-300ms.
+2. After 2 consecutive failures, the code actively pulses the I2C bus free,
+   restarts `Wire1`, resets the touch controller, and re-runs `imu.begin()`/
+   `rtc.begin()` — rather than just waiting for the next transaction to
+   spontaneously work.
+
+**What's left:** the remaining ~250-300ms per event is now mostly the
+recovery procedure itself (bus pulses + the touch chip's required 50ms
+reset settle time + peripheral re-init), not blocking. It's a hiccup, not a
+freeze, but it's still there.
+
+## Roadmap: making this less hiccup-prone
+
+None of these are implemented yet — they're options worth picking between
+rather than defaults to silently add, since each has a real trade-off.
+
+1. **Interrupt-driven touch instead of fixed-interval polling.**
+   `TOUCH_INT_PIN` is wired but currently unused — the driver polls every
+   16ms regardless of whether the chip is mid-scan, which is exactly the
+   condition that triggers the long stretch. If the CST816T pulls INT low
+   only when a fresh report is genuinely ready, gating reads on that
+   instead of a fixed timer would mean we simply never poll it while it's
+   busy. This is the most likely candidate to meaningfully reduce *how
+   often* stalls happen, not just how fast they resolve. Untested — the
+   chip's INT behavior in this design wasn't confirmed during this session.
+
+2. **Adaptive backoff during heavy touch.** The touch report includes a
+   finger/contact count; when it's high (heavy multi-touch), temporarily
+   slow down or pause IMU/RTC polling for a short window rather than
+   contending for the bus at the exact moment it's most likely to stall.
+
+3. **Non-blocking / async I2C.** The RP2040 SDK supports IRQ-driven I2C
+   transactions (start a transfer, return immediately, check a completion
+   flag later) instead of the blocking calls the Arduino Wire API uses
+   under the hood. This would let the display/buzzer/button logic keep
+   running smoothly even during a slow transaction, hiding the latency
+   from the user experience entirely rather than shortening it. Bigger
+   rewrite — touches all three driver files, not just `main.cpp`.
+
+4. **Hardware watchdog** (RP2040 has one, exposed via `rp2040.wdt_begin()`
+   in arduino-pico) as a last-resort safety net — if some future edge case
+   produces a hang longer than the current mitigations handle, the MCU
+   resets itself rather than staying stuck indefinitely. Cheap to add,
+   purely defensive, doesn't address the root cause.
+
+5. **Touch chip power/scan-mode registers.** The CST816T likely has
+   configuration registers affecting its internal scan rate or power mode
+   that could reduce how loaded it gets under sustained contact — this
+   would need the actual datasheet (not just the schematic) to pursue, and
+   wasn't investigated in this session.
+
+If you pick this back up later, #1 (interrupt-driven touch) is the best
+first move — it directly targets the trigger condition rather than reacting
+faster after the fact, and it's a contained change to `CST816T.h` +
+`main.cpp`'s touch-polling block.
