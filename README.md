@@ -57,35 +57,64 @@ catch a live stream at the right moment:
 
 ## Project layout
 
+The firmware was originally one ~970-line `main.cpp`; it's now split by
+concern so each page/subsystem is editable on its own. `include/Globals.h`
+is the shared contract every module includes — peripheral objects, shared
+state (`extern`), and function prototypes. Each `.cpp` below defines only
+what it owns; nothing outside `main.cpp`'s `loop()` reaches into another
+module's internals.
+
 ```
 platformio.ini          - build config, board = rpipico, core = earlephilhower
 include/board_pins.h     - all verified GPIO/I2C pin + address definitions
+include/Globals.h        - shared peripheral objects, state, function prototypes
 lib/CST816T/             - touch controller driver (polling-based, + reset())
 lib/QMI8658/              - IMU driver (accel + gyro + temp)
 lib/PCF85063/             - RTC driver (get/set date-time)
-src/main.cpp             - main app: 3 pages, canvas framebuffer, I2C
-                            recovery, serial commands (see below)
+src/main.cpp             - setup() + loop() only - dispatches to the modules below
+src/Globals.cpp          - definitions for everything declared extern in Globals.h
+src/PageClock.cpp        - page 1: analog station-clock face
+src/PageGraphs.cpp       - page 2: scrolling accel/gyro graphs
+src/PageDiag.cpp         - page 3: diagnostics readout
+src/PageManager.cpp      - page switching + PWR button handling
+src/TouchFade.cpp        - fading touch-point feedback (pixel-accurate restore)
+src/Backlight.cpp        - backlight control + wrist-raise wake detector
+src/Buzzer.cpp           - beep() + its off-timer watchdog
+src/I2CRecovery.cpp      - bus recovery + fault-streak-triggered active recovery
+src/RtcSeed.cpp          - compile-time RTC seeding (temporary, see below)
+src/SerialCommands.cpp   - event log + status/log/stream/help commands
 extras/i2c_scanner/      - standalone I2C bus scanner sketch
 ```
 
-### `src/main.cpp` structure
+Quick pointers for common edits:
+- **Change what a page looks like** → that page's file only
+  (`PageClock.cpp`/`PageGraphs.cpp`/`PageDiag.cpp`). Each owns its own
+  layout constants.
+- **Add a new page** → add it to the `Page` enum in `Globals.h`, write a
+  `PageWhatever.cpp` following the existing pattern (compose into `canvas`,
+  blit once), and add its dispatch block to `main.cpp`'s `loop()`.
+- **Tune backlight wake / buzzer / I2C recovery behavior** → the relevant
+  single file (`Backlight.cpp`, `Buzzer.cpp`, `I2CRecovery.cpp`) — each has
+  its own tunable constants near the top.
+- **Add a serial command** → `SerialCommands.cpp`'s `handleCommand()`.
 
-- **Canvas framebuffer**: everything below the static header composes into
-  an off-screen `GFXcanvas16` (~119KB RAM) before being blitted to the
-  display, so redraws never show a "cleared, not yet redrawn" flash.
-- **Page 1 (clock)**: analog station-clock face, redrawn once per second.
-- **Page 2 (graphs)**: scrolling accel/gyro traces, ~10Hz.
-- **Page 3 (diagnostics)**: peripheral status, I2C recovery count, PWR press
-  count, loop rate, uptime, raw battery ADC, free heap.
-- **Fading touch dots**: snapshot the real pixels under them before drawing,
-  so they restore exactly rather than assuming a black background.
-- **I2C fault recovery**: see below — this is the most fragile part of the
-  system and the one most likely to need further tuning on your unit.
-- **RTC seeding**: `seedRtcFromCompileTime()` sets the clock from the
-  firmware's own build timestamp on every boot. This is a **temporary**
-  stand-in for not having an RTC backup battery installed — remove that call
-  once you add one, or it'll keep overwriting the RTC's real time on every
-  reflash.
+Key behaviors, unchanged from before the split:
+
+- **Canvas framebuffer** (`Globals.cpp`): everything below the static
+  header composes into an off-screen `GFXcanvas16` (~119KB RAM) before
+  being blitted to the display, so redraws never show a "cleared, not yet
+  redrawn" flash.
+- **Fading touch dots** (`TouchFade.cpp`): snapshot the real pixels under
+  them before drawing, so they restore exactly rather than assuming a
+  black background.
+- **I2C fault recovery** (`I2CRecovery.cpp`): see below — this is the most
+  fragile part of the system and the one most likely to need further
+  tuning on your unit.
+- **RTC seeding** (`RtcSeed.cpp`): `seedRtcFromCompileTime()` sets the
+  clock from the firmware's own build timestamp on every boot. This is a
+  **temporary** stand-in for not having an RTC backup battery installed —
+  remove the call in `main.cpp`'s `setup()` once you add one, or it'll
+  keep overwriting the RTC's real time on every reflash.
 
 ## Notes / things worth double-checking on your unit
 
@@ -241,3 +270,4 @@ If you pick this back up later, #1 (interrupt-driven touch) is the best
 first move — it directly targets the trigger condition rather than reacting
 faster after the fact, and it's a contained change to `CST816T.h` +
 `main.cpp`'s touch-polling block.
+
